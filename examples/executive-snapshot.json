@@ -1,0 +1,85 @@
+{
+  "runbook_id": "executive-snapshot",
+  "version": "4.2.0",
+  "schema_version": "1.0",
+  "name": "Executive Snapshot",
+  "description": "Weekly executive brief from live connectors: revenue, cash, traffic, compared and divergences flagged.",
+  "mode": "required",
+  "failure_policy": "fail_closed",
+  "invocation": {
+    "user_action": true,
+    "product_event": true,
+    "schedule": true,
+    "cancellable": true
+  },
+  "prerequisites": {
+    "connectors": ["quickbooks", "stripe", "ga4"],
+    "checks": [
+      {"id": "qb-health", "type": "connector_health", "ref": "quickbooks"},
+      {"id": "stripe-health", "type": "connector_health", "ref": "stripe"},
+      {"id": "ga4-health", "type": "connector_health", "ref": "ga4"}
+    ]
+  },
+  "instructions": "Pull profit and loss from QuickBooks. Pull recognized revenue from Stripe. Pull sessions and conversion events from GA4. Compare the three revenue views. Flag any divergence above 2 percent with the likely cause. Emit the executive snapshot as a structured summary with each number cited to its source record.",
+  "allowed_tools": [
+    "quickbooks_profit_and_loss",
+    "quickbooks_balance_sheet",
+    "stripe_revenue",
+    "stripe_cash_balance",
+    "ga4_sessions",
+    "ga4_conversion_events"
+  ],
+  "checkpoints": [
+    {
+      "id": "cp-revenue-qb",
+      "kind": "tool_call",
+      "required": true,
+      "match": {"tool": "quickbooks_profit_and_loss"},
+      "timeout": 6
+    },
+    {
+      "id": "cp-revenue-stripe",
+      "kind": "tool_call",
+      "required": true,
+      "match": {"tool": "stripe_revenue"},
+      "timeout": 6
+    },
+    {
+      "id": "cp-sessions-ga4",
+      "kind": "tool_call",
+      "required": true,
+      "match": {"tool": "ga4_sessions"},
+      "timeout": 6
+    },
+    {
+      "id": "cp-compare",
+      "kind": "validation",
+      "required": true,
+      "condition": "divergence_checked",
+      "timeout": 10
+    },
+    {
+      "id": "cp-emit",
+      "kind": "condition",
+      "required": true,
+      "condition": "final_output",
+      "timeout": 12
+    }
+  ],
+  "completion": {
+    "condition": "final_output",
+    "receipt": true
+  },
+  "receipt_format": {
+    "version": "1.0",
+    "fields": [
+      "runbook_id",
+      "version",
+      "content_hash",
+      "tools_called",
+      "checkpoint_states",
+      "result_summary",
+      "failure_reason"
+    ]
+  }
+}
