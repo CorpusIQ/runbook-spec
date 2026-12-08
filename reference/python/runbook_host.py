@@ -4,13 +4,21 @@
 Deterministic at the host boundary, free reasoning between checkpoints.
 
 The host resolves a versioned runbook from a trusted skills server, pins it,
-constrains the tool set, observes the tool-call stream for checkpoints, and
-emits a machine-readable receipt. The model never self-reports compliance.
+constrains the tool set, executes every requested tool through a supplied
+executor, observes successful results for checkpoints, and emits a
+machine-readable receipt. The model never self-reports compliance, and a
+checkpoint can never be marked complete by a tool that did not actually run.
 
 Usage (as a library):
     from runbook_host import RunbookHost, RunbookClient
 
-    host = RunbookHost(client=AnthropicRunbookClient(api_key=...))
+    host = RunbookHost(
+        client=AnthropicRunbookClient(api_key=...),
+        resolver=resolver,
+        registry=my_tool_registry,          # tools the host may expose
+        executor=my_executor,               # callable(name, args) -> (ok, text)
+        connector_health=my_health_check,   # callable(connector_name) -> bool
+    )
     receipt = host.execute("executive-snapshot", "4.2.0")
 """
 from __future__ import annotations
@@ -31,6 +39,12 @@ except ImportError:  # pragma: no cover
 SCHEMA_VERSION = "1.0"
 MAX_TURNS_DEFAULT = 50
 
+# Checkpoint conditions the base host evaluates without host-supplied hooks.
+# A "condition" checkpoint must use one of these (or a registered predicate);
+# "validation" requires a registered validator; "user_confirm" a confirmer.
+# Anything not evaluable is rejected at acquisition, before the model runs.
+SUPPORTED_CONDITIONS = ("final_output",)
+
 
 class RunbookError(Exception):
     """Base error for runbook execution failures."""
@@ -41,7 +55,7 @@ class RunbookNotFound(RunbookError):
 
 
 class RunbookValidationError(RunbookError):
-    """The manifest failed schema or content-hash validation."""
+    """The manifest failed schema, identity, content-hash, or capability validation."""
 
 
 class PrerequisiteError(RunbookError):
@@ -54,6 +68,10 @@ class CheckpointTimeout(RunbookError):
 
 class CompletionConditionError(RunbookError):
     """The completion condition was not satisfied within the turn budget."""
+
+
+class ToolAuthorizationError(RunbookError):
+    """The model requested a tool outside the runbook's allow-list."""
 
 
 # ---------------------------------------------------------------------------
@@ -74,7 +92,7 @@ def content_hash_of(manifest: Dict[str, Any]) -> str:
 
 def validate_schema(manifest: Dict[str, Any]) -> None:
     """Minimal structural validation. In production, run against the JSON
-    Schema (schema/runbook.v1.schema.json) with a validator like jsonschema."""
+    Schema (schema/runbook.v1-schema.json) with a validator like jsonschema."""
     required = [
         "runbook_id", "version", "schema_version", "name",
         "instructions", "checkpoints", "completion", "failure_policy",
@@ -188,12 +206,26 @@ class RunbookHost:
         self,
         client: RunbookClient,
         resolver: Callable[[str, str], Dict[str, Any]],
+        registry: Optional[Any] = None,
+        executor: Optional[Callable[[str, Dict[str, Any]], Any]] = None,
         connector_health: Optional[Callable[[str], bool]] = None,
+        validators: Optional[Dict[str, Callable[[Dict[str, Any], Dict[str, Any]], bool]]] = None,
+        confirmer: Optional[Callable[[Dict[str, Any], Dict[str, Any]], bool]] = None,
         max_turns: int = MAX_TURNS_DEFAULT,
     ):
         self.client = client
         self.resolver = resolver
-        self.connector_health = connector_health or (lambda c: True)
+        # A missing registry exposes NOTHING (fail closed) rather than
+        # crashing on a missing attribute or leaking every tool.
+        self._registry = registry if registry is not None else []
+        # Tool execution. If absent, tools cannot run and no tool_call
+        # checkpoint can ever complete - we never fabricate a result.
+        self.executor = executor
+        # Connector health. If absent while the manifest declares connector
+        # prerequisites, acquisition fails closed rather than assuming healthy.
+        self.connector_health = connector_health
+        self.validators = validators or {}
+        self.confirmer = confirmer
         self.max_turns = max_turns
 
     # -- acquisition --------------------------------------------------------
@@ -203,73 +235,180 @@ class RunbookHost:
         if manifest is None:
             raise RunbookNotFound(f"{runbook_id}@{version} not found")
         validate_schema(manifest)
+
+        # Identity pinning: the resolved manifest MUST be the one requested.
+        if manifest["runbook_id"] != runbook_id:
+            raise RunbookValidationError(
+                f"identity mismatch: requested {runbook_id!r}, resolved "
+                f"{manifest['runbook_id']!r}"
+            )
+        if manifest["version"] != version:
+            raise RunbookValidationError(
+                f"version mismatch: requested {version!r}, resolved "
+                f"{manifest['version']!r}"
+            )
+
+        # Content hash is REQUIRED - an unsigned manifest is not trusted.
         declared = manifest.get("content_hash")
+        if not declared:
+            raise RunbookValidationError("missing content_hash (manifest not pinned)")
         actual = content_hash_of(manifest)
-        if declared and declared != actual:
+        if declared != actual:
             raise RunbookValidationError(
                 f"content hash mismatch: declared {declared}, computed {actual}"
             )
+
+        # Capability check: every checkpoint kind must be evaluable by THIS
+        # host, or the run is rejected before the first model call.
+        for cp in manifest["checkpoints"]:
+            kind = cp["kind"]
+            if kind == "tool_call":
+                continue
+            if kind == "condition":
+                cond = cp.get("condition")
+                if cond not in SUPPORTED_CONDITIONS and cond not in self.validators:
+                    raise RunbookValidationError(
+                        f"checkpoint {cp['id']}: condition {cond!r} is not "
+                        f"supported by this host (no registered predicate)"
+                    )
+            elif kind == "validation":
+                if cp.get("condition") not in self.validators:
+                    raise RunbookValidationError(
+                        f"checkpoint {cp['id']}: validation "
+                        f"{cp.get('condition')!r} has no registered validator"
+                    )
+            elif kind == "user_confirm":
+                if self.confirmer is None:
+                    raise RunbookValidationError(
+                        f"checkpoint {cp['id']}: user_confirm requires a confirmer"
+                    )
         return manifest
 
     # -- prerequisites ------------------------------------------------------
 
     def _check_prerequisites(self, manifest: Dict[str, Any]) -> None:
         prereq = manifest.get("prerequisites") or {}
-        for connector in prereq.get("connectors", []):
-            if not self.connector_health(connector):
+        connectors = prereq.get("connectors", [])
+        checks = prereq.get("checks", [])
+        health = self.connector_health
+        if (connectors or checks) and health is None:
+            raise PrerequisiteError(
+                "manifest declares connector prerequisites but the host has no "
+                "connector_health checker configured"
+            )
+        for connector in connectors:
+            if health is not None and not health(connector):
                 raise PrerequisiteError(f"connector not healthy: {connector}")
-        for check in prereq.get("checks", []):
-            if check.get("type") == "connector_health":
+        for check in checks:
+            ctype = check.get("type")
+            if ctype == "connector_health":
                 ref = check.get("ref", "")
-                if ref and not self.connector_health(ref):
+                if ref and (health is None or not health(ref)):
                     raise PrerequisiteError(f"prerequisite failed: {check}")
+            else:
+                # OAuth, schema, version, and any other declared check type
+                # must NOT be silently skipped - fail closed.
+                raise PrerequisiteError(
+                    f"unsupported prerequisite check type: {ctype!r} "
+                    f"(check {check.get('id', '?')})"
+                )
 
     # -- tool surface -------------------------------------------------------
 
     def _tool_surface(self, manifest: Dict[str, Any]) -> List[Dict[str, Any]]:
-        """The host exposes ONLY the runbook's allowed tools. The model cannot
-        see or call anything outside the allow-list."""
-        allow = manifest.get("allowed_tools", [])
+        """The host exposes ONLY the runbook's allowed tools.
+
+        An empty or absent allow-list exposes NOTHING (fail closed). The model
+        cannot see or call anything outside the allow-list.
+        """
+        allow = set(manifest.get("allowed_tools") or [])
+        if not allow:
+            return []
         surface = []
         for t in self._registry:
-            if not allow or t["name"] in allow:
+            name = t["name"] if isinstance(t, dict) else t
+            if name in allow:
                 surface.append(t)
         return surface
 
-    # -- checkpoint observation ---------------------------------------------
+    # -- tool execution -----------------------------------------------------
 
-    def _observe(self, content, manifest, state: Dict[str, Any]) -> None:
-        """Track required checkpoints from the tool-call stream. The model
-        never self-reports compliance; the host derives it from the stream."""
-        for block in content:
-            if getattr(block, "type", None) != "tool_use":
+    def _execute_tool(self, name: str, args: Dict[str, Any]):
+        """Run the tool through the host executor. Returns (ok, result_text).
+
+        With no executor, execution is unavailable and returns (False, ...) so
+        no checkpoint can be marked done on a fabricated result.
+        """
+        if self.executor is None:
+            return False, "tool execution unavailable: no executor configured"
+        try:
+            out = self.executor(name, args)
+        except Exception as e:  # noqa: BLE001 - surface any executor error
+            return False, f"tool execution error: {e}"
+        if isinstance(out, tuple) and len(out) == 2:
+            return bool(out[0]), str(out[1])
+        if out is None:
+            return False, "tool returned no result"
+        return True, str(out)
+
+    def _mark_tool_checkpoints(self, name: str, args: Dict[str, Any],
+                               manifest: Dict[str, Any],
+                               state: Dict[str, Any]) -> None:
+        """Mark matching tool_call checkpoints done - ONLY after a successful
+        execution, never from mere tool_use intent."""
+        for cp in manifest["checkpoints"]:
+            if cp["kind"] != "tool_call":
                 continue
-            name = block.name
-            state["tools_called"].append(name)
-            args = block.input or {}
-            for cp in manifest["checkpoints"]:
-                cid = cp["id"]
-                if state["checkpoints"].get(cid) in ("done", "failed"):
-                    continue
-                if cp["kind"] == "tool_call":
-                    match = cp.get("match") or {}
-                    if match.get("tool") == name:
-                        args_ok = all(
-                            args.get(k) == v for k, v in (match.get("args") or {}).items()
-                        )
-                        if args_ok:
-                            state["checkpoints"][cid] = "done"
+            cid = cp["id"]
+            if state["checkpoints"].get(cid) in ("done", "failed"):
+                continue
+            match = cp.get("match") or {}
+            if match.get("tool") != name:
+                continue
+            args_ok = all(args.get(k) == v for k, v in (match.get("args") or {}).items())
+            if args_ok:
+                state["checkpoints"][cid] = "done"
+
+    # -- checkpoint timeout -------------------------------------------------
 
     def _checkpoint_timeout(self, manifest, state) -> None:
         for cp in manifest["checkpoints"]:
-            cid = cp["id"]
+            # Advisory (non-required) checkpoints never terminate a run.
+            if not cp.get("required", True):
+                continue
             limit = cp.get("timeout", 0)
-            if limit and state["checkpoints"].get(cid) != "done":
-                turns = state["turns"]
-                if turns >= limit:
+            if limit and state["checkpoints"].get(cp["id"]) != "done":
+                # '>' not '>=': a timeout of N allows N turns of model work;
+                # timeout=1 must not fail before the first model call.
+                if state["turns"] > limit:
                     raise CheckpointTimeout(
-                        f"checkpoint {cid} not reached within {limit} turns"
+                        f"checkpoint {cp['id']} not reached within {limit} turns"
                     )
+
+    # -- non-tool checkpoint evaluation -------------------------------------
+
+    def _evaluate_conditions(self, manifest, state) -> None:
+        for cp in manifest["checkpoints"]:
+            cid = cp["id"]
+            if state["checkpoints"].get(cid) in ("done", "failed"):
+                continue
+            kind = cp["kind"]
+            try:
+                if kind == "condition":
+                    cond = cp.get("condition")
+                    if cond == "final_output" and state.get("final_output"):
+                        state["checkpoints"][cid] = "done"
+                    elif cond in self.validators and self.validators[cond](state, manifest):
+                        state["checkpoints"][cid] = "done"
+                elif kind == "validation":
+                    fn = self.validators.get(cp.get("condition"))
+                    if fn and fn(state, manifest):
+                        state["checkpoints"][cid] = "done"
+                elif kind == "user_confirm":
+                    if self.confirmer and self.confirmer(state, manifest):
+                        state["checkpoints"][cid] = "done"
+            except Exception:
+                state["checkpoints"][cid] = "failed"
 
     # -- completion ---------------------------------------------------------
 
@@ -283,7 +422,6 @@ class RunbookHost:
         cond = (manifest.get("completion") or {}).get("condition", "final_output")
         if cond == "final_output":
             return bool(state.get("final_output"))
-        # Custom predicates can be injected via subclassing.
         return self.evaluate_condition(cond, state)
 
     def evaluate_condition(self, condition: str, state: Dict[str, Any]) -> bool:
@@ -323,41 +461,68 @@ class RunbookHost:
             f"You must complete every required checkpoint. Never claim "
             f"completion without emitting the final output."
         )
-        tools = self._tool_surface(manifest)
-        messages: List[Dict] = []
-        if user_input:
-            messages.append({"role": "user", "content": user_input})
 
         try:
+            # Fail-closed surface build: any error here becomes a failure
+            # receipt, never an uncaught exception.
+            tools = self._tool_surface(manifest)
+            # The set of names actually offered to the model this run. A tool
+            # is executable only if it was exposed (allow-list AND registry).
+            exposed = {(t["name"] if isinstance(t, dict) else t) for t in tools}
+            messages: List[Dict] = []
+            if user_input:
+                messages.append({"role": "user", "content": user_input})
+
             while state["turns"] < self.max_turns:
                 state["turns"] += 1
                 self._checkpoint_timeout(manifest, state)
 
                 resp = self.client.send(messages, system=system, tools=tools)
                 content = resp["content"]
-                self._observe(content, manifest, state)
 
-                # If the model produced text and no tool calls, and completion
-                # is satisfied, we are done.
                 text_blocks = [b for b in content if getattr(b, "type", None) == "text"]
                 tool_blocks = [b for b in content if getattr(b, "type", None) == "tool_use"]
+
                 if tool_blocks:
-                    messages.append({"role": "assistant", "content": [
+                    # Echo the assistant turn (text + tool_use) as one message.
+                    assistant_content = [
                         {"type": "text", "text": b.text} for b in text_blocks
                     ] + [
                         {"type": "tool_use", "id": b.id, "name": b.name, "input": b.input}
                         for b in tool_blocks
-                    ]})
-                    # Tool results (in a real host these come from the MCP
-                    # server; here the loop continues after injecting them).
+                    ]
+                    messages.append({"role": "assistant", "content": assistant_content})
+
+                    # Execute each requested tool and answer in ONE user turn
+                    # with the real results (all tool_results for a turn belong
+                    # in the following user message).
+                    tool_results: List[Dict] = []
                     for b in tool_blocks:
-                        messages.append({"role": "user", "content": [
-                            {"type": "tool_result", "tool_use_id": b.id, "content": "<result>"}
-                        ]})
+                        name = b.name
+                        args = b.input or {}
+                        if name not in exposed:
+                            raise ToolAuthorizationError(
+                                f"tool {name!r} is not exposed by this runbook "
+                                f"(not in the allow-list or registry)"
+                            )
+                        state["tools_called"].append(name)
+                        ok, result_text = self._execute_tool(name, args)
+                        if ok:
+                            self._mark_tool_checkpoints(name, args, manifest, state)
+                        tool_results.append({
+                            "type": "tool_result",
+                            "tool_use_id": b.id,
+                            "content": result_text,
+                            "is_error": not ok,
+                        })
+                    messages.append({"role": "user", "content": tool_results})
                     continue
 
                 if text_blocks:
                     state["final_output"] = text_blocks[-1].text
+
+                # Evaluate condition/validation/confirm checkpoints this turn.
+                self._evaluate_conditions(manifest, state)
 
                 if self._completion_satisfied(manifest, state):
                     duration = int((time.monotonic() - start) * 1000)
@@ -406,5 +571,4 @@ class MemoryResolver:
 
     def __call__(self, runbook_id: str, version: str) -> Optional[Dict[str, Any]]:
         key = f"{runbook_id}@{version}"
-        manifest = self._store.get(key)
-        return manifest
+        return self._store.get(key)
