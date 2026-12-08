@@ -10,12 +10,14 @@ Run:  python3 run_conformance.py
 from __future__ import annotations
 
 import json
+import os
 import sys
 import types
 from dataclasses import dataclass
 from typing import Any, Dict, List
 
-sys.path.insert(0, "../reference/python")
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                                "..", "reference", "python"))
 from runbook_host import (  # noqa: E402
     RunbookHost,
     RunbookClient,
@@ -25,6 +27,7 @@ from runbook_host import (  # noqa: E402
     RunbookValidationError,
     PrerequisiteError,
     CheckpointTimeout,
+    ToolAuthorizationError,
     content_hash_of,
     canonical_json,
     validate_schema,
@@ -238,6 +241,7 @@ def test_checkpoint_observation():
         client=ScriptedClient(script),
         resolver=MemoryResolverStub({"executive-snapshot@4.2.0": m}),
         connector_health=lambda c: True,
+        executor=lambda name, args: (True, "ok"),
     )
     host._registry = FakeRegistry(m["allowed_tools"])
     receipt = host.execute("executive-snapshot", "4.2.0")
@@ -264,6 +268,7 @@ def test_checkpoint_not_satisfied_fails():
         client=ScriptedClient(script),
         resolver=MemoryResolverStub({"executive-snapshot@4.2.0": m}),
         connector_health=lambda c: True,
+        executor=lambda name, args: (True, "ok"),
         max_turns=4,
     )
     host._registry = FakeRegistry(m["allowed_tools"])
@@ -287,6 +292,7 @@ def test_checkpoint_timeout():
         client=ScriptedClient(script),
         resolver=MemoryResolverStub({"executive-snapshot@4.2.0": m}),
         connector_health=lambda c: True,
+        executor=lambda name, args: (True, "ok"),
         max_turns=10,
     )
     host._registry = FakeRegistry(m["allowed_tools"])
@@ -330,6 +336,147 @@ def test_not_found():
           and "not found" in receipt.failure_reason.lower())
 
 
+def test_no_executor_fails_closed():
+    # A host with no executor cannot run tools; it must NOT emit a success
+    # receipt by marking checkpoints done on tool_use intent alone.
+    script = [
+        {"tool_calls": [{"name": "quickbooks_profit_and_loss"}]},
+        {"tool_calls": [{"name": "stripe_revenue"}]},
+        {"tool_calls": [{"name": "ga4_sessions"}]},
+        {"text": "Revenue $100K."},
+        {"text": "Revenue $100K."},
+    ]
+    m = base_manifest()
+    host = RunbookHost(
+        client=ScriptedClient(script),
+        resolver=MemoryResolverStub({"executive-snapshot@4.2.0": m}),
+        connector_health=lambda c: True,
+        max_turns=5,
+    )
+    host._registry = FakeRegistry(m["allowed_tools"])
+    receipt = host.execute("executive-snapshot", "4.2.0")
+    check("no executor -> no success receipt", receipt.failure_reason is not None)
+    check("no executor -> checkpoints never done",
+          all(v != "done" for v in receipt.checkpoint_states.values()))
+
+
+def test_executor_error_blocks_completion():
+    script = [
+        {"tool_calls": [{"name": "quickbooks_profit_and_loss"}]},
+        {"tool_calls": [{"name": "stripe_revenue"}]},
+        {"tool_calls": [{"name": "ga4_sessions"}]},
+        {"text": "Revenue $100K."},
+        {"text": "Revenue $100K."},
+    ]
+    m = base_manifest()
+    host = RunbookHost(
+        client=ScriptedClient(script),
+        resolver=MemoryResolverStub({"executive-snapshot@4.2.0": m}),
+        connector_health=lambda c: True,
+        executor=lambda name, args: (False, "connector unavailable"),
+        max_turns=5,
+    )
+    host._registry = FakeRegistry(m["allowed_tools"])
+    receipt = host.execute("executive-snapshot", "4.2.0")
+    check("failed tool execution does not complete checkpoints",
+          receipt.failure_reason is not None
+          and all(v != "done" for v in receipt.checkpoint_states.values()))
+
+
+def test_unlisted_tool_rejected():
+    m = base_manifest(allowed_tools=["quickbooks_profit_and_loss"])
+    m["checkpoints"] = [{"id": "cp-qb", "kind": "tool_call", "required": True,
+                         "match": {"tool": "quickbooks_profit_and_loss"}}]
+    m["content_hash"] = content_hash_of(m)
+    script = [
+        {"tool_calls": [{"name": "admin_delete_all"}]},
+        {"text": "done"},
+    ]
+    host = RunbookHost(
+        client=ScriptedClient(script),
+        resolver=MemoryResolverStub({"executive-snapshot@4.2.0": m}),
+        connector_health=lambda c: True,
+        executor=lambda name, args: (True, "ok"),
+        registry=FakeRegistry(["quickbooks_profit_and_loss"]),
+        max_turns=3,
+    )
+    receipt = host.execute("executive-snapshot", "4.2.0")
+    check("unlisted tool request is rejected",
+          receipt.failure_reason is not None
+          and "allow-list" in receipt.failure_reason)
+
+
+def test_empty_allow_list_exposes_nothing():
+    m = base_manifest(allowed_tools=[])
+    host = RunbookHost(
+        client=ScriptedClient([]),
+        resolver=MemoryResolverStub({"executive-snapshot@4.2.0": m}),
+        connector_health=lambda c: True,
+    )
+    host._registry = FakeRegistry(["a", "b", "c", "admin_delete_all"])
+    surface = host._tool_surface(m)
+    check("empty allow-list fails closed (no tools exposed)", surface == [])
+
+
+def test_version_mismatch_rejected():
+    m = base_manifest(version="9.9.9")
+    host = RunbookHost(
+        client=ScriptedClient([]),
+        resolver=MemoryResolverStub({"executive-snapshot@4.2.0": m}),
+        connector_health=lambda c: True,
+    )
+    receipt = host.execute("executive-snapshot", "4.2.0")
+    check("resolved version must equal requested version",
+          receipt.failure_reason is not None
+          and "version mismatch" in receipt.failure_reason)
+
+
+def test_missing_content_hash_rejected():
+    m = base_manifest()
+    del m["content_hash"]
+    host = RunbookHost(
+        client=ScriptedClient([]),
+        resolver=MemoryResolverStub({"executive-snapshot@4.2.0": m}),
+        connector_health=lambda c: True,
+    )
+    receipt = host.execute("executive-snapshot", "4.2.0")
+    check("unsigned manifest (no content_hash) is rejected",
+          receipt.failure_reason is not None
+          and "content_hash" in receipt.failure_reason)
+
+
+def test_unsupported_prerequisite_rejected():
+    m = base_manifest(prerequisites={
+        "connectors": [],
+        "checks": [{"id": "oauth", "type": "oauth", "ref": "quickbooks"}],
+    })
+    host = RunbookHost(
+        client=ScriptedClient([]),
+        resolver=MemoryResolverStub({"executive-snapshot@4.2.0": m}),
+        connector_health=lambda c: True,
+    )
+    receipt = host.execute("executive-snapshot", "4.2.0")
+    check("unsupported prerequisite type fails closed",
+          receipt.failure_reason is not None
+          and "unsupported prerequisite" in receipt.failure_reason)
+
+
+def test_unsupported_checkpoint_rejected():
+    m = base_manifest(checkpoints=[
+        {"id": "cp-val", "kind": "validation", "required": True,
+         "condition": "divergence_checked"},
+    ])
+    host = RunbookHost(
+        client=ScriptedClient([]),
+        resolver=MemoryResolverStub({"executive-snapshot@4.2.0": m}),
+        connector_health=lambda c: True,
+    )
+    receipt = host.execute("executive-snapshot", "4.2.0")
+    check("unregistered validation checkpoint fails closed",
+          receipt.failure_reason is not None
+          and "validator" in receipt.failure_reason)
+
+
 class MemoryResolverStub:
     def __init__(self, store: Dict[str, Dict[str, Any]]):
         self._store = store
@@ -347,6 +494,14 @@ def main():
     test_checkpoint_timeout()
     test_allow_list_enforced()
     test_not_found()
+    test_no_executor_fails_closed()
+    test_executor_error_blocks_completion()
+    test_unlisted_tool_rejected()
+    test_empty_allow_list_exposes_nothing()
+    test_version_mismatch_rejected()
+    test_missing_content_hash_rejected()
+    test_unsupported_prerequisite_rejected()
+    test_unsupported_checkpoint_rejected()
 
     print("runbook.v1 conformance suite")
     print("=" * 46)

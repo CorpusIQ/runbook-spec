@@ -13,11 +13,27 @@
     "cancellable": true
   },
   "prerequisites": {
-    "connectors": ["quickbooks", "stripe", "ga4"],
+    "connectors": [
+      "quickbooks",
+      "stripe",
+      "ga4"
+    ],
     "checks": [
-      {"id": "qb-health", "type": "connector_health", "ref": "quickbooks"},
-      {"id": "stripe-health", "type": "connector_health", "ref": "stripe"},
-      {"id": "ga4-health", "type": "connector_health", "ref": "ga4"}
+      {
+        "id": "qb-health",
+        "type": "connector_health",
+        "ref": "quickbooks"
+      },
+      {
+        "id": "stripe-health",
+        "type": "connector_health",
+        "ref": "stripe"
+      },
+      {
+        "id": "ga4-health",
+        "type": "connector_health",
+        "ref": "ga4"
+      }
     ]
   },
   "instructions": "Pull profit and loss from QuickBooks. Pull recognized revenue from Stripe. Pull sessions and conversion events from GA4. Compare the three revenue views. Flag any divergence above 2 percent with the likely cause. Emit the executive snapshot as a structured summary with each number cited to its source record.",
@@ -34,29 +50,37 @@
       "id": "cp-revenue-qb",
       "kind": "tool_call",
       "required": true,
-      "match": {"tool": "quickbooks_profit_and_loss"},
+      "match": {
+        "tool": "quickbooks_profit_and_loss"
+      },
       "timeout": 6
     },
     {
       "id": "cp-revenue-stripe",
       "kind": "tool_call",
       "required": true,
-      "match": {"tool": "stripe_revenue"},
+      "match": {
+        "tool": "stripe_revenue"
+      },
       "timeout": 6
     },
     {
       "id": "cp-sessions-ga4",
       "kind": "tool_call",
       "required": true,
-      "match": {"tool": "ga4_sessions"},
+      "match": {
+        "tool": "ga4_sessions"
+      },
       "timeout": 6
     },
     {
       "id": "cp-compare",
-      "kind": "validation",
+      "kind": "tool_call",
       "required": true,
-      "condition": "divergence_checked",
-      "timeout": 10
+      "timeout": 10,
+      "match": {
+        "tool": "ga4_conversion_events"
+      }
     },
     {
       "id": "cp-emit",
@@ -81,5 +105,6 @@
       "result_summary",
       "failure_reason"
     ]
-  }
+  },
+  "content_hash": "sha256:e090d2a75dbce1b8f4ca9865d3128cbe1b4577bb905a5c875e89a14c8bb2db49"
 }

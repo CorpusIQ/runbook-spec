@@ -101,5 +101,5 @@ wrap any model API by implementing the `RunbookClient` interface.
 
 ## 9. Conformance
 
-`conformance/run_conformance.py` — 24 tests, all passing. The standard tests
+`conformance/run_conformance.py` — 33 tests, all passing. The standard tests
 itself.

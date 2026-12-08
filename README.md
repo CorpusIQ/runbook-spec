@@ -53,7 +53,7 @@ executed by the host with fail-closed semantics:
 schema/runbook.v1.schema.json   JSON Schema for the manifest
 spec/runbook-v1.md              The specification
 reference/python/               Reference host implementation
-conformance/                    Conformance test suite (24 tests)
+conformance/                    Conformance test suite (33 tests)
 examples/                       Example manifests
 ```
 
@@ -63,12 +63,17 @@ The reference implementation passes its own conformance suite:
 
 ```
 python3 conformance/run_conformance.py
-PASS: 24  FAIL: 0
+PASS: 33  FAIL: 0
 ```
 
 The suite covers: schema validation, content hashing, tamper detection,
 prerequisite fail-closed, checkpoint observation, checkpoint timeout,
-allow-list enforcement, receipt emission, and missing-runbook behavior.
+allow-list enforcement, receipt emission, missing-runbook behavior, and the
+fail-closed guarantees: a checkpoint completes only after a tool actually
+executes successfully, an empty allow-list exposes nothing, unlisted tool
+requests are rejected, a substituted version and an unsigned manifest are
+rejected, and unsupported prerequisite or checkpoint kinds fail before the
+first model call.
 
 ## Why this exists
 
