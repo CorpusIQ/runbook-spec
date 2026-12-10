@@ -83,3 +83,7 @@ enterprise procurement, those are the same word.
 ## License
 
 MIT
+
+---
+
+**Running an agent on a schedule?** The [Hermes production playbook](https://github.com/CorpusIQ/hermes-production-playbook) collects what breaks once an agent runs unattended: memory caps, cron overlap, guardrails, approval gates, cost ceilings and observability, with a copy-in kit of portable skills and three tested scripts.
